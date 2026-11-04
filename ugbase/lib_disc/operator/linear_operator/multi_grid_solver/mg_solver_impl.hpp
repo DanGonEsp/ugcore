@@ -1799,6 +1799,10 @@ presmooth_and_restriction(int lev)
 	GridLevel gw_gl; enter_debug_writer_section(gw_gl, "Restriction", lev, lf.n_restr_calls);
 	GMG_PROFILE_BEGIN(GMG_Restrict_Transfer);
 	try{
+	#ifdef UG_PARALLEL
+		// Restriction writes rank-local contributions at shared coarse DoFs.
+		lc.sd->set_storage_type(PST_ADDITIVE);
+	#endif
 		lf.Restriction->do_restrict(*lc.sd, *spD);
 	}
 	UG_CATCH_THROW("GMG: Restriction from lev "<<lev<<" to "<<lev-1<<" failed.");
