@@ -70,6 +70,10 @@
 
 namespace ug{
 
+static const bool GMG_CHECK_ENABLED = false;
+static const bool C_CGC_DISABLE = true;
+static const int GMG_CHECK_ITER = 0;
+
 ////////////////////////////////////////////////////////////////////////////////
 // Constructor
 ////////////////////////////////////////////////////////////////////////////////
@@ -234,10 +238,50 @@ apply(vector_type& rC, const vector_type& rD)
 		m_vLevData[m_topLev]->sc->set(0.0);
 		GMG_PROFILE_END();
 
-	//	start mg-cycle
+		const bool check = GMG_CHECK_ENABLED && m_dbgIterCnt == GMG_CHECK_ITER;
+		LevData& top = *m_vLevData[m_topLev];
+
+		SmartPtr<vector_type> initialDefect;
+		if(check)
+			initialDefect = make_sp(new vector_type(*top.sd));
+
+		// start mg-cycle
 		GMG_PROFILE_BEGIN(GMG_Apply_lmgc);
 		lmgc(m_topLev, m_cycleType);
 		GMG_PROFILE_END();
+
+		// DEBUG: Verify complete V-cycle
+		if(check)
+		{
+			vector_type expectedDefect(*initialDefect);
+			vector_type totalCorrection = *top.sc;
+
+		#ifdef UG_PARALLEL
+			expectedDefect.set_storage_type(PST_ADDITIVE);
+			totalCorrection.set_storage_type(PST_CONSISTENT);
+		#endif
+
+			// Expected residual = initial residual - A * total correction
+			top.A->apply_sub(expectedDefect, totalCorrection);
+
+			vector_type defectError = expectedDefect;
+		#ifdef UG_PARALLEL
+			defectError.set_storage_type(top.sd->get_storage_mask());
+		#endif
+			defectError -= *top.sd;
+
+			number initialNorm = sqrt(VecProd(*initialDefect, *initialDefect));
+			number finalNorm = sqrt(VecProd(*top.sd, *top.sd));
+			number errorNorm = sqrt(VecProd(defectError, defectError));
+
+			UG_LOG("GMG CHECK FULL CYCLE level " << m_topLev
+				   << " initial = " << initialNorm
+				   << " final = " << finalNorm
+				   << " ratio = " << finalNorm / (initialNorm > 0.0 ? initialNorm : 1.0)
+				   << " error = " << errorNorm
+				   << " relative_error = " << errorNorm / (initialNorm > 0.0 ? initialNorm : 1.0)
+				   << "\n");
+		}
 
 	//	project top lev to surface
 		GMG_PROFILE_BEGIN(GMG_Apply_AddCorrectionToSurface);
@@ -955,10 +999,152 @@ init_rap_operator()
 		}
 		#endif
 
+		matrix_type A_before;
+		if(GMG_CHECK_ENABLED && lev == 6)
+			A_before = *lc.A;
+		
+		if(GMG_CHECK_ENABLED && lev == 6)
+		{
+			size_t nonzero = 0;
+			number maxBlock = 0.0;
+
+			for(size_t i = 0; i < lc.A->num_rows(); ++i)
+			{
+				for(auto it = lc.A->begin_row(i); it != lc.A->end_row(i); ++it)
+				{
+					const number a = BlockNorm(it.value());
+					maxBlock = std::max(maxBlock, a);
+
+					if(a > 1e-14)
+						++nonzero;
+				}
+			}
+
+			UG_LOG("GMG CHECK INITIAL COARSE level " << lev-1
+				   << " nonzero_blocks = " << nonzero
+				   << " max_block = " << maxBlock << "\n");
+		}
+		
 		GMG_PROFILE_BEGIN(GMG_BuildRAP_MultiplyRAP);
 		AddMultiplyOf(*lc.A, *R, *spA, *P);
 		GMG_PROFILE_END();
 		UG_DLOG(LIB_DISC_MULTIGRID, 4, "  end   init_rap_operator: build rap on lev "<<lev<<"\n");
+		
+		// DEBUG: Decompose RAP into fine-grid diagonal and off-diagonal contributions
+		if(GMG_CHECK_ENABLED && lev == 6)
+		{
+			matrix_type D, O, RDPT, ROPT;
+
+			const size_t nf = spA->num_rows();
+			const size_t nc = lc.A->num_rows();
+
+			D.resize_and_clear(nf, nf);
+			O.resize_and_clear(nf, nf);
+			RDPT.resize_and_clear(nc, nc);
+			ROPT.resize_and_clear(nc, nc);
+
+		#ifdef UG_PARALLEL
+			D.set_layouts(spA->layouts());
+			O.set_layouts(spA->layouts());
+			RDPT.set_layouts(lc.A->layouts());
+			ROPT.set_layouts(lc.A->layouts());
+
+			D.set_storage_type(spA->get_storage_mask());
+			O.set_storage_type(spA->get_storage_mask());
+			RDPT.set_storage_type(lc.A->get_storage_mask());
+			ROPT.set_storage_type(lc.A->get_storage_mask());
+		#endif
+
+			typedef typename matrix_type::row_iterator row_iterator;
+
+			for(size_t i = 0; i < nf; ++i)
+			{
+				for(row_iterator it = spA->begin_row(i); it != spA->end_row(i); ++it)
+				{
+					if(it.index() == i)
+						D(i, i) = it.value();
+					else
+						O(i, it.index()) = it.value();
+				}
+			}
+
+			AddMultiplyOf(RDPT, *R, D, *P);
+			AddMultiplyOf(ROPT, *R, O, *P);
+
+			matrix_type* parts[2] = {&RDPT, &ROPT};
+			const char* names[2] = {"RDP", "ROP"};
+
+			for(size_t part = 0; part < 2; ++part)
+			{
+				number maxDiag = 0.0;
+				number maxOff = 0.0;
+				number offNormSq = 0.0;
+
+				for(size_t i = 0; i < nc; ++i)
+				{
+					for(row_iterator it = parts[part]->begin_row(i);
+						it != parts[part]->end_row(i); ++it)
+					{
+						const number a = BlockRef(it.value(), 3, 3);
+
+						if(i == it.index())
+							maxDiag = std::max(maxDiag, std::abs(a));
+						else
+						{
+							maxOff = std::max(maxOff, std::abs(a));
+							offNormSq += a*a;
+						}
+					}
+				}
+
+				UG_LOG("GMG CHECK RAP SPLIT level " << lev-1
+					   << " part = " << names[part]
+					   << " max_diag_cc = " << maxDiag
+					   << " max_offdiag_cc = " << maxOff
+					   << " offdiag_frobenius_cc = " << sqrt(offNormSq)
+					   << "\n");
+			}
+			
+			// Verify A_after = A_before + R*D*P + R*O*P
+			matrix_type A_check;
+			A_check = A_before;
+
+			AddMultiplyOf(A_check, *R, D, *P);
+			AddMultiplyOf(A_check, *R, O, *P);
+
+			number diffNormSq = 0.0;
+			number matrixNormSq = 0.0;
+			number maxDiff = 0.0;
+
+			for(size_t i = 0; i < nc; ++i)
+			{
+				std::map<size_t, number> diff;
+
+				for(auto it = A_check.begin_row(i); it != A_check.end_row(i); ++it)
+					diff[it.index()] += BlockRef(it.value(), 3, 3);
+
+				for(auto it = lc.A->begin_row(i); it != lc.A->end_row(i); ++it)
+				{
+					const number a = BlockRef(it.value(), 3, 3);
+					diff[it.index()] -= a;
+					matrixNormSq += a*a;
+				}
+
+				for(const auto& entry : diff)
+				{
+					const number e = entry.second;
+					diffNormSq += e*e;
+					maxDiff = std::max(maxDiff, std::abs(e));
+				}
+			}
+
+			UG_LOG("GMG CHECK RAP RECONSTRUCTION level " << lev-1
+				   << " relative_error = "
+				   << std::sqrt(diffNormSq) /
+					  std::max(std::sqrt(matrixNormSq), number(1e-30))
+				   << " max_error = " << maxDiff << "\n");
+		}
+		
 	}
 	GMG_PROFILE_END();
 	UG_DLOG(LIB_DISC_MULTIGRID, 4, "  end   init_rap_operator: build rap\n");
@@ -1143,6 +1329,76 @@ init_smoother()
 	for(int lev = m_baseLev+1; lev <= m_topLev; ++lev)
 	{
 		LevData& ld = *m_vLevData[lev];
+		
+		// DEBUG: Inspect sand-volume-fraction matrix block before ILU initialization
+		if(GMG_CHECK_ENABLED && lev == 5)
+		{
+			const size_t c = 3;
+			const number eps = 1e-12;
+
+			number minDiag = std::numeric_limits<number>::max();
+			number maxDiag = 0.0;
+			number maxOffDiag = 0.0;
+			number maxOffOverDiag = 0.0;
+
+			size_t zeroDiag = 0;
+			size_t negativeDiag = 0;
+			size_t nonDominant = 0;
+
+			for(size_t i = 0; i < ld.A->num_rows(); ++i)
+			{
+				number diag = 0.0;
+				number offSum = 0.0;
+
+				typedef typename matrix_type::row_iterator row_iterator;
+				row_iterator it = ld.A->begin_row(i);
+				row_iterator end = ld.A->end_row(i);
+
+				for(; it != end; ++it)
+				{
+					const number a = BlockRef(it.value(), c, c);
+
+					if(it.index() == i)
+						diag = a;
+					else
+					{
+						offSum += std::abs(a);
+						maxOffDiag = std::max(maxOffDiag, std::abs(a));
+					}
+				}
+
+				const number absDiag = std::abs(diag);
+
+				minDiag = std::min(minDiag, absDiag);
+				maxDiag = std::max(maxDiag, absDiag);
+
+				if(absDiag < eps) ++zeroDiag;
+				if(diag < 0.0) ++negativeDiag;
+				if(offSum > absDiag) ++nonDominant;
+
+				if(absDiag > eps)
+					maxOffOverDiag = std::max(maxOffOverDiag, offSum / absDiag);
+			}
+
+			UG_LOG("GMG CHECK MATRIX C level " << lev
+				   << " rows = " << ld.A->num_rows()
+				   << " min_diag = " << minDiag
+				   << " max_diag = " << maxDiag
+				   << " zero_diag = " << zeroDiag
+				   << " negative_diag = " << negativeDiag
+				   << " max_offdiag = " << maxOffDiag
+				   << " max_offdiag_sum_ratio = " << maxOffOverDiag
+				   << " non_dominant_rows = " << nonDominant
+				   << "\n");
+		}
+		
+		if(GMG_CHECK_ENABLED && lev == m_topLev-1){
+			UG_LOG("GMG CHECK SMOOTHER level " << lev
+				   << " same_instance = " << (ld.PreSmoother == ld.PostSmoother)
+				   << " pre = " << ld.PreSmoother->config_string()
+				   << " post = " << ld.PostSmoother->config_string()
+				   << "\n");
+		}
 
 		UG_DLOG(LIB_DISC_MULTIGRID, 4, "  init_smoother: initializing pre-smoother on lev "<<lev<<"\n");
 		bool success;
@@ -1689,24 +1945,38 @@ presmooth_and_restriction(int lev)
 	GMG_PROFILE_FUNC();
 	LevData& lf = *m_vLevData[lev];
 	LevData& lc = *m_vLevData[lev-1];
-
+	const bool check = GMG_CHECK_ENABLED && m_dbgIterCnt == GMG_CHECK_ITER;
+	
 	UG_DLOG(LIB_DISC_MULTIGRID, 3, "gmg-start - presmooth on level "<<lev<<"\n");
 	log_debug_data(lev, lf.n_restr_calls, "BeforePreSmooth");
 	mg_stats_defect(*lf.sd, lev, mg_stats_type::BEFORE_PRE_SMOOTH);
-
-//	PRESMOOTH
+	
+	//	PRESMOOTH
 	GMG_PROFILE_BEGIN(GMG_PreSmooth);
 	try{
-	//	smooth several times
+		//	smooth several times
 		for(int nu = 0; nu < m_numPreSmooth; ++nu)
 		{
-		//	a)  Compute t = B*d with some iterator B
+			// DEBUG: Save state before pre-smoothing
+			SmartPtr<vector_type> defectBeforePre, correctionBeforePre;
+			if(check){
+				defectBeforePre = make_sp(new vector_type(*lf.sd));
+				correctionBeforePre = make_sp(new vector_type(*lf.sc));
+			}
+			
+			//	a)  Compute t = B*d with some iterator B
 			GridLevel gw_gl; enter_debug_writer_section(gw_gl, "PreSmoother", lev, lf.n_pre_calls, nu);
 			if(!lf.PreSmoother->apply(*lf.st, *lf.sd))
 				UG_THROW("GMG: Smoothing step "<<nu+1<<" on level "<<lev<<" failed.");
 			leave_debug_writer_section(gw_gl);
-
-		//	b) handle patch rim.
+			
+			if(C_CGC_DISABLE && lev < m_topLev)
+			{
+				for(size_t i = 0; i < lf.st->size(); ++i)
+					BlockRef((*lf.st)[i], 3) = 0.0;
+			}
+			
+			//	b) handle patch rim.
 			if(!m_bSmoothOnSurfaceRim){
 				const std::vector<size_t>& vShadowing = lf.vShadowing;
 				for(size_t i = 0; i < vShadowing.size(); ++i)
@@ -1716,34 +1986,93 @@ presmooth_and_restriction(int lev)
 					lc.RimCpl_Coarse_Fine.matmul_minus(*lc.sd, *lf.st);
 				// make sure each lc.sd has the same PST
 				// (if m_LocalFullRefLevel not equal on every proc)
-				#ifdef UG_PARALLEL
+#ifdef UG_PARALLEL
 				else
 					lc.sd->set_storage_type(PST_ADDITIVE);
-				#endif
+#endif
 			}
+			
+			// DEBUG: ILU correction amplification
+			if(check)
+			{
+				const number defectNorm = sqrt(VecProd(*defectBeforePre, *defectBeforePre));
+				const number correctionNorm = sqrt(VecProd(*lf.st, *lf.st));
+				
+				UG_LOG("GMG CHECK ILU level " << lev
+					   << " step " << nu
+					   << " |r| = " << defectNorm
+					   << " |t| = " << correctionNorm
+					   << " |t|/|r| = " << correctionNorm / (defectNorm > 0.0 ? defectNorm : 1.0)
+					   << "\n");
+			}
+			//	c) update the defect with this correction ...
+			//lf.A->apply_sub(*lf.sd, *lf.st);
+			SmartPtr<vector_type> expectedDefect;
+			if(check){
+				vector_type At(*lf.sd);
+				lf.A->apply(At, *lf.st);
 
-		//	c) update the defect with this correction ...
+				expectedDefect = make_sp(new vector_type(*defectBeforePre));
+				expectedDefect->set_storage_type(At.get_storage_mask());
+				*expectedDefect -= At;
+			}
+			
+			// c) Original residual update
 			lf.A->apply_sub(*lf.sd, *lf.st);
+			
+			// DEBUG: Compare expected and actual residual
+			if(check){
+				vector_type defectError(*expectedDefect);
+				defectError.set_storage_type(lf.sd->get_storage_mask());
+				defectError -= *lf.sd;
 
-		//	d) ... and add the correction to the overall correction
-			if(nu < m_numPreSmooth-1)
-				(*lf.sc) += (*lf.st);
+				number beforeNorm = sqrt(VecProd(*defectBeforePre, *defectBeforePre));
+				number afterNorm = sqrt(VecProd(*lf.sd, *lf.sd));
+				number errorNorm = sqrt(VecProd(defectError, defectError));
+
+				UG_LOG("GMG CHECK PRESMOOTH DEFECT level " << lev
+					   << " step " << nu
+					   << " before = " << beforeNorm
+					   << " after = " << afterNorm
+					   << " ratio = " << afterNorm / (beforeNorm > 0.0 ? beforeNorm : 1.0)
+					   << " error = " << errorNorm << "\n");
+			}
+			
+			
+			//	d) ... and add the correction to the overall correction
+			(*lf.sc) += (*lf.st);
+			
+			// DEBUG: Verify pre-smoothing correction accumulation
+			if(check){
+				vector_type expectedCorrection(*correctionBeforePre);
+				expectedCorrection += *lf.st;
+
+				vector_type correctionError = expectedCorrection;
+				correctionError.set_storage_type(lf.sc->get_storage_mask());
+				correctionError -= *lf.sc;
+
+				number correctionErrorNorm = sqrt(VecProd(correctionError, correctionError));
+
+				UG_LOG("GMG CHECK PRESMOOTH CORRECTION level " << lev
+					   << " step " << nu
+					   << " |error| = " << correctionErrorNorm << "\n");
+			}
 		}
 	}
 	UG_CATCH_THROW("GMG: Pre-Smoothing on level "<<lev<<" failed.");
 	lf.n_pre_calls++;
 	GMG_PROFILE_END();
-
+	
 	log_debug_data(lev, lf.n_restr_calls, "AfterPreSmooth_BeforeCom");
 	mg_stats_defect(*lf.sd, lev, mg_stats_type::AFTER_PRE_SMOOTH);
 	UG_DLOG(LIB_DISC_MULTIGRID, 3, "gmg-stop - presmooth on level "<<lev<<"\n");
-
-//	PARALLEL CASE:
+	
+	//	PARALLEL CASE:
 	SmartPtr<GF> spD = lf.sd;
-	#ifdef UG_PARALLEL
+#ifdef UG_PARALLEL
 	ComPol_VecAddSetZero<vector_type> cpVecAdd(lf.t.get());
 	if( !lf.t->layouts()->vertical_slave().empty() ||
-		!lf.t->layouts()->vertical_master().empty())
+	   !lf.t->layouts()->vertical_master().empty())
 	{
 		//	v-slaves indicate, that part of the parent are stored on a different proc.
 		//	Thus the values of the defect must be transfered to the v-masters and will
@@ -1754,12 +2083,12 @@ presmooth_and_restriction(int lev)
 		//	is additive-unique regarding v-masters and v-slaves (v-slaves will be set to 0).
 		//	We use a temporary vector including ghost, such that the no-ghost defect
 		//	remains valid and can be used when the cycle comes back to this level.
-
+		
 		GMG_PROFILE_BEGIN(GMG_Restrict_CopyNoghostToGhost);
 		SetLayoutValues(&(*lf.t), lf.t->layouts()->vertical_master(), 0);
 		copy_noghost_to_ghost(lf.t, lf.sd, lf.vMapPatchToGlobal);
 		GMG_PROFILE_END();
-
+		
 		GMG_PROFILE_BEGIN(GMG_Restrict_CollectAndSend);
 		m_Com.send_data(lf.t->layouts()->vertical_slave(), cpVecAdd);
 		m_Com.receive_data(lf.t->layouts()->vertical_master(), cpVecAdd);
@@ -1770,32 +2099,32 @@ presmooth_and_restriction(int lev)
 			m_Com.wait();
 			GMG_PROFILE_END();
 		}
-
+		
 		spD = lf.t;
 	}
-	#endif
-
+#endif
+	
 	GMG_PROFILE_BEGIN(GMG_Restrict_OverlapedComputation);
-//	reset corr on coarse level
+	//	reset corr on coarse level
 	lc.sc->set(0.0);
-
-//	update last correction
-	if(m_numPreSmooth > 0)
-		(*lf.sc) += (*lf.st);
+	
+	//	update last correction
+	//if(m_numPreSmooth > 0) //Ask Dmitry
+	//(*lf.sc) += (*lf.st);
 	GMG_PROFILE_END();
-
-	#ifdef UG_PARALLEL
+	
+#ifdef UG_PARALLEL
 	if(m_bCommCompOverlap){
 		GMG_PROFILE_BEGIN(GMG_Restrict_RecieveAndExtract_WithOverlap);
 		m_Com.wait();
 		GMG_PROFILE_END();
 	}
-	#endif
-
+#endif
+	
 	UG_DLOG(LIB_DISC_MULTIGRID, 3, "gmg-start - restriction on level "<<lev<<"\n");
 	log_debug_data(lev, lf.n_restr_calls, "BeforeRestrict");
-
-//	RESTRICTION:
+	
+	//	RESTRICTION:
 	GridLevel gw_gl; enter_debug_writer_section(gw_gl, "Restriction", lev, lf.n_restr_calls);
 	GMG_PROFILE_BEGIN(GMG_Restrict_Transfer);
 	try{
@@ -1807,12 +2136,54 @@ presmooth_and_restriction(int lev)
 	}
 	UG_CATCH_THROW("GMG: Restriction from lev "<<lev<<" to "<<lev-1<<" failed.");
 	GMG_PROFILE_END();
-
+	
+	
+	// DEBUG: Verify restriction r_c = R * r_f
+	if(check)
+	{
+		SmartPtr<matrix_type> R = lf.Restriction->restriction(
+															  lc.sd->grid_level(), spD->grid_level(), m_spApproxSpace);
+		
+		vector_type fineDefect = *spD;
+		vector_type expectedCoarse = *lc.sd;
+		
+		fineDefect.set_storage_type(PST_CONSISTENT);
+		
+		R->apply(expectedCoarse, fineDefect);
+		
+		vector_type restrictionError = expectedCoarse;
+		restrictionError.set_storage_type(lc.sd->get_storage_mask());
+		restrictionError -= *lc.sd;
+		
+		number expectedNorm = sqrt(VecProd(expectedCoarse, expectedCoarse));
+		number errorNorm = sqrt(VecProd(restrictionError, restrictionError));
+		
+		UG_LOG("GMG CHECK RESTRICT level " << lev
+			   << " -> " << lev-1
+			   << " |R*r_f| = " << expectedNorm
+			   << " |R*r_f - r_c| = " << errorNorm
+			   << " relative = " << errorNorm / (expectedNorm > 0.0 ? expectedNorm : 1.0)
+			   << "\n");
+	}
+	
 //	apply post processes
 	GMG_PROFILE_BEGIN(GMG_Restrict_PostProcess);
 	for(size_t i = 0; i < m_vspRestrictionPostProcess.size(); ++i)
 		m_vspRestrictionPostProcess[i]->post_process(lc.sd);
 	GMG_PROFILE_END();
+	
+	if(C_CGC_DISABLE)
+	{
+		for(size_t i = 0; i < lc.sd->size(); ++i)
+			BlockRef((*lc.sd)[i], 3) = 0.0;
+
+		number maxC = 0.0;
+		for(size_t i = 0; i < lc.sd->size(); ++i)
+			maxC = std::max(maxC, std::abs(BlockRef((*lc.sd)[i], 3)));
+
+		//UG_LOG("GMG C_CGC RESTRICT " << lev << " -> " << lev-1 << " max_c_defect = " << maxC << "\n");
+	}
+	
 	leave_debug_writer_section(gw_gl);
 	lf.n_restr_calls++;
 
@@ -1823,6 +2194,8 @@ template <typename TDomain, typename TAlgebra>
 void AssembledMultiGridCycle<TDomain, TAlgebra>::
 prolongation_and_postsmooth(int lev)
 {
+	const bool check = GMG_CHECK_ENABLED && m_dbgIterCnt == GMG_CHECK_ITER;
+	
 	GMG_PROFILE_FUNC();
 	LevData& lf = *m_vLevData[lev];
 	LevData& lc = *m_vLevData[lev-1];
@@ -1852,7 +2225,6 @@ prolongation_and_postsmooth(int lev)
 		lc.RimCpl_Fine_Coarse.matmul_minus(*lf.sd, *lc.sc);
 		GMG_PROFILE_END();
 	}
-	log_debug_data(lev, lf.n_prolong_calls, "AfterCoarseGridDefect");
 
 //	PROLONGATE:
 	GridLevel gw_gl; enter_debug_writer_section(gw_gl, "Prolongation", lev, lf.n_prolong_calls);
@@ -1896,42 +2268,256 @@ prolongation_and_postsmooth(int lev)
 	}
 #endif
 
+	// DEBUG: Raw prolongated correction before post-processing
+	if(check)
+		write_debug(*lf.st, "Cor_AfterProlongRaw", lf.n_prolong_calls);
+	
 //	apply post processes
 	GMG_PROFILE_BEGIN(GMG_Prolongate_PostProcess);
 	for(size_t i = 0; i < m_vspProlongationPostProcess.size(); ++i)
 		m_vspProlongationPostProcess[i]->post_process(lf.st);
 	GMG_PROFILE_END();
 	
+	if(C_CGC_DISABLE)
+	{
+		for(size_t i = 0; i < lf.st->size(); ++i)
+			BlockRef((*lf.st)[i], 3) = 0.0;
+
+		number maxC = 0.0;
+		for(size_t i = 0; i < lf.st->size(); ++i)
+			maxC = std::max(maxC, std::abs(BlockRef((*lf.st)[i], 3)));
+
+		//UG_LOG("GMG C_CGC PROLONG " << lev-1 << " -> " << lev << " max_c_correction = " << maxC << "\n");
+	}
+	
 	leave_debug_writer_section(gw_gl);
 
+	/*GMG_PROFILE_BEGIN(GMG_AddCoarseGridCorrection);
+	(*lf.sc) += (*lf.st);
+	GMG_PROFILE_END();
+	
+	GMG_PROFILE_BEGIN(GMG_UpdateDefectAfterCoarseGridDefect);
+	lf.A->apply_sub(*lf.sd, *lf.st);
+	GMG_PROFILE_END();*/
+	
+	// DEBUG: Preserve the defect before applying the coarse correction
+	SmartPtr<vector_type> defectBefore, prolongExpected;
+	// DEBUG: Check prolongation against the explicit P matrix
+	if(check)
+	{
+		defectBefore = make_sp(new vector_type(*lf.sd));
+
+		SmartPtr<matrix_type> P = lf.Prolongation->prolongation(
+			lf.st->grid_level(), lc.sc->grid_level(), m_spApproxSpace);
+
+		prolongExpected = make_sp(new vector_type(*lf.st));
+
+		const vector_type& coarseCorrection = *lc.sc;
+		P->axpy(*prolongExpected, 0.0, *prolongExpected, 1.0, coarseCorrection);
+
+		vector_type prolongError(*prolongExpected);
+		prolongError -= *lf.st;
+
+		number pNorm = sqrt(VecProd(*prolongExpected, *prolongExpected));
+		number pError = sqrt(VecProd(prolongError, prolongError));
+
+		UG_LOG("GMG CHECK PROLONG level " << lev
+			   << " |P*e_c| = " << pNorm
+			   << " |P*e_c - t_f| = " << pError
+			   << " relative = " << pError / (pNorm > 0.0 ? pNorm : 1.0)
+			   << "\n");
+	}
+	
+
+	// ORIGINAL: Add coarse-grid correction
+	
+	
+	// DEBUG: Verify Galerkin operator A_c = R * A_f * P
+	if(check)
+	{
+		SmartPtr<matrix_type> R = lf.Restriction->restriction(
+			lc.st->grid_level(), lf.st->grid_level(), m_spApproxSpace);
+
+		SmartPtr<matrix_type> P = lf.Prolongation->prolongation(
+			lf.st->grid_level(), lc.st->grid_level(), m_spApproxSpace);
+
+		const vector_type coarseCorrection = *lc.sc;
+
+		// P * e_c
+		vector_type Pe = *lf.st;
+		P->axpy(Pe, 0.0, Pe, 1.0, coarseCorrection);
+
+		// A_f * P * e_c
+		vector_type AfPe = *lf.sd;
+		lf.A->axpy(AfPe, 0.0, AfPe, 1.0, Pe);
+
+		// R * A_f * P * e_c
+		vector_type RAfPe = *lc.sd;
+		R->axpy(RAfPe, 0.0, RAfPe, 1.0, AfPe);
+
+		// A_c * e_c
+		vector_type Ace = *lc.sd;
+		lc.A->axpy(Ace, 0.0, Ace, 1.0, coarseCorrection);
+
+		// Difference
+		vector_type error = Ace;
+		error.set_storage_type(RAfPe.get_storage_mask());
+		error -= RAfPe;
+
+		number normAc = sqrt(VecProd(Ace, Ace));
+		number normRAP = sqrt(VecProd(RAfPe, RAfPe));
+		number normError = sqrt(VecProd(error, error));
+
+		UG_LOG("GMG CHECK RAP level " << lev << " -> " << lev-1
+			   << " |Ac*ec| = " << normAc
+			   << " |R*Af*P*ec| = " << normRAP
+			   << " |difference| = " << normError
+			   << " relative = " << normError / (normAc > 0.0 ? normAc : 1.0)
+			   << "\n");
+	}
+	
+	// DEBUG: Test coarse-grid correction damping without changing the solution
+	if(check)
+	{
+		vector_type q(*lf.sd);
+		lf.A->apply(q, *lf.st);
+
+		const number rr = VecProd(*lf.sd, *lf.sd);
+		const number rq = VecProd(*lf.sd, q);
+		const number qq = VecProd(q, q);
+
+		if(rr > 0.0 && qq > 0.0)
+		{
+			const number alphaOpt = rq / qq;
+			const number alphaTest[] = {0.0, 0.1, 0.25, 0.5, 1.0, alphaOpt};
+
+			UG_LOG("GMG CHECK CGC OPT level " << lev
+				   << " alpha_opt = " << alphaOpt
+				   << " r_dot_q = " << rq
+				   << " q_dot_q = " << qq << "\n");
+
+			for(size_t i = 0; i < 6; ++i)
+			{
+				const number a = alphaTest[i];
+				const number normSq = rr - 2.0*a*rq + a*a*qq;
+				const number ratio = sqrt(std::max(number(0.0), normSq) / rr);
+
+				UG_LOG("GMG CHECK CGC DAMP level " << lev
+					   << " alpha = " << a
+					   << " ratio = " << ratio << "\n");
+			}
+		}
+	}
 // 	add coarse grid correction: c := c + t
 	GMG_PROFILE_BEGIN(GMG_AddCoarseGridCorrection);
 	(*lf.sc) += (*lf.st);
 	GMG_PROFILE_END();
 
+	// ORIGINAL: Update fine-grid defect
+	GMG_PROFILE_BEGIN(GMG_UpdateDefectAfterCoarseGridDefect);
+	lf.A->apply_sub(*lf.sd, *lf.st);
+	GMG_PROFILE_END();
+
+	// DEBUG: Independently reconstruct the residual update
+	if(check){
+		vector_type expectedDefect(*defectBefore);
+		// Required storage types for ParallelMatrix::matmul_minus
+		expectedDefect.set_storage_type(PST_ADDITIVE);
+		prolongExpected->set_storage_type(PST_CONSISTENT);
+		
+		lf.A->apply_sub(expectedDefect, *prolongExpected);
+		
+		vector_type defectError = expectedDefect;
+		defectError -= *lf.sd;
+		
+		number dNorm = sqrt(VecProd(expectedDefect, expectedDefect));
+		number dError = sqrt(VecProd(defectError, defectError));
+		
+		UG_LOG("GMG CHECK DEFECT level " << lev
+			   << " |expected defect| = " << dNorm
+			   << " |difference| = " << dError
+			   << " relative = " << dError / (dNorm > 0.0 ? dNorm : 1.0)
+			   << "\n");
+		
+		number beforeNorm = sqrt(VecProd(*defectBefore, *defectBefore));
+		number afterNorm  = sqrt(VecProd(*lf.sd, *lf.sd));
+		
+		UG_LOG("GMG CHECK REDUCTION level " << lev
+			   << " before = " << beforeNorm
+			   << " after = " << afterNorm
+			   << " ratio = " << afterNorm / (beforeNorm > 0.0 ? beforeNorm : 1.0)
+			   << "\n");
+		
+	}
+	// DEBUG: Verify restricted residual after coarse-grid correction
+	if(check)
+	{
+		SmartPtr<matrix_type> R = lf.Restriction->restriction(
+			lc.sd->grid_level(), lf.sd->grid_level(), m_spApproxSpace);
+
+		// Restrict residual before coarse-grid correction
+		vector_type fineBefore(*defectBefore);
+		vector_type coarseBefore = *lc.sd;
+		R->axpy(coarseBefore, 0.0, coarseBefore, 1.0, fineBefore);
+
+		// Restrict residual after coarse-grid correction
+		vector_type fineAfter = *lf.sd;
+		vector_type coarseAfter = *lc.sd;
+		R->axpy(coarseAfter, 0.0, coarseAfter, 1.0, fineAfter);
+
+		number normBefore = sqrt(VecProd(coarseBefore, coarseBefore));
+		number normAfter = sqrt(VecProd(coarseAfter, coarseAfter));
+
+		UG_LOG("GMG CHECK RESTRICTED DEFECT level " << lev
+			   << " -> " << lev-1
+			   << " |R*r_before| = " << normBefore
+			   << " |R*r_after| = " << normAfter
+			   << " relative = " << normAfter / (normBefore > 0.0 ? normBefore : 1.0)
+			   << "\n");
+	}
+	
+	log_debug_data(lev, lf.n_prolong_calls, "AfterCoarseGridDefect");
+
+
+
+
 	UG_DLOG(LIB_DISC_MULTIGRID, 3, "gmg-stop - prolongation on level "<<lev<<"\n");
 	UG_DLOG(LIB_DISC_MULTIGRID, 3, "gmg-start - postsmooth on level "<<lev<<"\n");
 	// log_debug_data(lev, lf.n_prolong_calls, "BeforePostSmooth");
 
+	
 // 	POST-SMOOTH:
 	GMG_PROFILE_BEGIN(GMG_PostSmooth);
+	
+
+	log_debug_data(lev, lf.n_prolong_calls, "BeforePostSmooth");
+	mg_stats_defect(*lf.sd, lev, mg_stats_type::BEFORE_POST_SMOOTH);
+	
 	try{
 	//	smooth several times
 		for(int nu = 0; nu < m_numPostSmooth; ++nu)
 		{
-		//	update defect
-			lf.A->apply_sub(*lf.sd, *lf.st);
-
-			if(nu == 0){
-				log_debug_data(lev, lf.n_prolong_calls, "BeforePostSmooth");
-				mg_stats_defect(*lf.sd, lev, mg_stats_type::BEFORE_POST_SMOOTH);
+			// DEBUG: Save state before post-smoothing
+			SmartPtr<vector_type> defectBeforePost, correctionBeforePost;
+			SmartPtr<GF> defectBeforePostGF;
+			if(check){
+				defectBeforePost = make_sp(new vector_type(*lf.sd));
+				correctionBeforePost = make_sp(new vector_type(*lf.sc));
+				if(lev == m_topLev-1)
+					defectBeforePostGF = lf.sd->clone();
 			}
-
+			
 		//	a)  Compute t = B*d with some iterator B
 			GridLevel gw_gl; enter_debug_writer_section(gw_gl, "PostSmoother", lev, lf.n_post_calls, nu);
 			if(!lf.PostSmoother->apply(*lf.st, *lf.sd))
 				UG_THROW("GMG: Smoothing step "<<nu+1<<" on level "<<lev<<" failed.");
 			leave_debug_writer_section(gw_gl);
+			
+			if(C_CGC_DISABLE && lev < m_topLev)
+			{
+				for(size_t i = 0; i < lf.st->size(); ++i)
+					BlockRef((*lf.st)[i], 3) = 0.0;
+			}
 
 		//	b) handle patch rim
 			if(!m_bSmoothOnSurfaceRim){
@@ -1942,24 +2528,138 @@ prolongation_and_postsmooth(int lev)
 				if(lev > m_LocalFullRefLevel)
 					lc.RimCpl_Coarse_Fine.matmul_minus(*lc.sd, *lf.st);
 			}
+			if(check && lev == m_topLev-1)
+			{
+				vector_type At(*lf.sd);
+				lf.A->apply(At, *lf.st);
+
+				const number rNorm = sqrt(VecProd(*defectBeforePost, *defectBeforePost));
+				const number tNorm = sqrt(VecProd(*lf.st, *lf.st));
+				const number AtNorm = sqrt(VecProd(At, At));
+
+				UG_LOG("GMG CHECK POST ILU level " << lev
+					   << " |r| = " << rNorm
+					   << " |t| = " << tNorm
+					   << " |A*t| = " << AtNorm
+					   << " |t|/|r| = " << tNorm / (rNorm > 0.0 ? rNorm : 1.0)
+					   << " |A*t|/|r| = " << AtNorm / (rNorm > 0.0 ? rNorm : 1.0)
+					   << "\n");
+			}
 
 		//	d) ... and add the correction to the overall correction
 			(*lf.sc) += (*lf.st);
+			
+			GMG_PROFILE_BEGIN(GMG_UpdateDefectAfterPostSmooth);
+			lf.A->apply_sub(*lf.sd, *lf.st);
+			GMG_PROFILE_END();
+			
+			
+			// DEBUG: Verify post-smoothing residual and correction
+			if(check)
+			{
+				// Independently calculate A * t
+				vector_type AtPost = *lf.sd;
+				const vector_type& postCorrection = *lf.st;
+				lf.A->axpy(AtPost, 0.0, AtPost, 1.0, postCorrection);
+
+				// Expected residual: r_new = r_old - A*t
+				vector_type expectedPost(*defectBeforePost);
+				expectedPost.set_storage_type(AtPost.get_storage_mask());
+				expectedPost -= AtPost;
+
+				vector_type defectErrorPost = expectedPost;
+				defectErrorPost.set_storage_type(lf.sd->get_storage_mask());
+				defectErrorPost -= *lf.sd;
+
+				// Expected accumulated correction
+				vector_type expectedCorrectionPost(*correctionBeforePost);
+				vector_type postStep = *lf.st;
+				postStep.set_storage_type(expectedCorrectionPost.get_storage_mask());
+				expectedCorrectionPost += postStep;
+
+				vector_type correctionErrorPost = expectedCorrectionPost;
+				correctionErrorPost.set_storage_type(lf.sc->get_storage_mask());
+				correctionErrorPost -= *lf.sc;
+
+				number beforeNorm = sqrt(VecProd(*defectBeforePost, *defectBeforePost));
+				number afterNorm = sqrt(VecProd(*lf.sd, *lf.sd));
+				number defectErrorNorm = sqrt(VecProd(defectErrorPost, defectErrorPost));
+				number correctionErrorNorm = sqrt(VecProd(correctionErrorPost, correctionErrorPost));
+
+				UG_LOG("GMG CHECK POSTSMOOTH level " << lev
+					   << " step " << nu
+					   << " before = " << beforeNorm
+					   << " after = " << afterNorm
+					   << " ratio = " << afterNorm / (beforeNorm > 0.0 ? beforeNorm : 1.0)
+					   << " defect_error = " << defectErrorNorm
+					   << " correction_error = " << correctionErrorNorm
+					   << "\n");
+			}
+			if(check && lev == m_topLev-1)
+			{
+				auto printComponentNorms = [&](const char* stage, SmartPtr<GF> source)
+				{
+					const size_t n = source->num_fct();
+
+					for(size_t f = 0; f < n; ++f)
+					{
+						std::vector<number> weights(n, 0.0);
+						weights[f] = 1.0;
+
+						SmartPtr<GF> filtered = source->clone();
+						ScaleGF<GF>(filtered, ConstSmartPtr<GF>(source), weights);
+
+						const number norm = sqrt(VecProd(*filtered, *filtered));
+
+						UG_LOG("GMG CHECK COMPONENT level " << lev
+							   << " stage=" << stage
+							   << " function=" << source->function_pattern()->name(f)
+							   << " norm=" << norm << "\n");
+					}
+				};
+
+				printComponentNorms("before_post", defectBeforePostGF);
+				printComponentNorms("after_post", lf.sd);
+				
+				// Component-wise ILU correction
+				printComponentNorms("ilu_correction", lf.st);
+
+				// Component-wise matrix response A*t
+				SmartPtr<GF> AtGF = lf.sd->clone();
+				lf.A->axpy(*AtGF, 0.0, *AtGF, 1.0, *lf.st);
+				printComponentNorms("ilu_A_correction", AtGF);
+				
+				const size_t n = lf.st->num_fct();
+				std::vector<number> onlyC(n, 0.0), withoutC(n, 1.0);
+
+				for(size_t f = 0; f < n; ++f){
+					if(std::string(lf.st->function_pattern()->name(f)) == "c"){
+						onlyC[f] = 1.0;
+						withoutC[f] = 0.0;
+					}
+				}
+
+				SmartPtr<GF> tC = lf.st->clone();
+				SmartPtr<GF> tOther = lf.st->clone();
+
+				ScaleGF<GF>(tC, ConstSmartPtr<GF>(lf.st), onlyC);
+				ScaleGF<GF>(tOther, ConstSmartPtr<GF>(lf.st), withoutC);
+
+				SmartPtr<GF> AtC = lf.sd->clone();
+				SmartPtr<GF> AtOther = lf.sd->clone();
+
+				lf.A->axpy(*AtC, 0.0, *AtC, 1.0, *tC);
+				lf.A->axpy(*AtOther, 0.0, *AtOther, 1.0, *tOther);
+
+				printComponentNorms("A_times_tC", AtC);
+				printComponentNorms("A_times_tOther", AtOther);
+			}
 		}
 	}
 	UG_CATCH_THROW("GMG: Post-Smoothing on level "<<lev<<" failed. ")
 	GMG_PROFILE_END();
 	lf.n_post_calls++;
 
-//	update the defect if required. In full-ref case, the defect is not needed
-//	anymore, since it will be restricted anyway. For adaptive case, however,
-//	we must keep track of the defect on the surface.
-//	We also need it if we want to write stats or debug data
-	if(lev >= m_LocalFullRefLevel || m_mgstats.valid() || m_spDebugWriter.valid()){
-		GMG_PROFILE_BEGIN(GMG_UpdateDefectAfterPostSmooth);
-		lf.A->apply_sub(*lf.sd, *lf.st);
-		GMG_PROFILE_END();
-	}
 
 	log_debug_data(lev, lf.n_prolong_calls, "AfterPostSmooth");
 	mg_stats_defect(*lf.sd, lev, mg_stats_type::AFTER_POST_SMOOTH);
@@ -1979,6 +2679,11 @@ base_solve(int lev)
 	LevData& ld = *m_vLevData[lev];
 
 	log_debug_data(lev, ld.n_base_calls, "BeforeBaseSolver");
+		
+	const bool check = GMG_CHECK_ENABLED && m_dbgIterCnt == GMG_CHECK_ITER;
+	SmartPtr<vector_type> baseRhs;
+	if(check)
+		baseRhs = make_sp(new vector_type(*ld.sd));
 	
 //	SOLVE BASE PROBLEM
 //	Here we distinguish two possibilities:
@@ -2072,11 +2777,39 @@ base_solve(int lev)
 		#endif
 		UG_DLOG(LIB_DISC_MULTIGRID, 3, " GMG: exiting gathered basesolver branch.\n");
 	}
+		
+	if(C_CGC_DISABLE)
+	{
+		for(size_t i = 0; i < ld.sc->size(); ++i)
+			BlockRef((*ld.sc)[i], 3) = 0.0;
+
+		number maxC = 0.0;
+		for(size_t i = 0; i < ld.sc->size(); ++i)
+			maxC = std::max(maxC, std::abs(BlockRef((*ld.sc)[i], 3)));
+
+		//UG_LOG("GMG C_CGC BASE level " << lev << " max_c_correction = " << maxC << "\n");
+	}
+
+	if(check)
+	{
+		vector_type baseResidual(*baseRhs);
+		ld.A->apply_sub(baseResidual, *ld.sc);
+
+		number rhsNorm = sqrt(VecProd(*baseRhs, *baseRhs));
+		number resNorm = sqrt(VecProd(baseResidual, baseResidual));
+		
+		UG_LOG("GMG CHECK BASE level " << lev
+			   << " |r_c| = " << rhsNorm
+			   << " |r_c - A_c*e_c| = " << resNorm
+			   << " relative = " << resNorm / (rhsNorm > 0.0 ? rhsNorm : 1.0)
+			   << "\n");
+	}
 
 //	update the defect if required. In full-ref case, the defect is not needed
 //	anymore, since it will be restricted anyway. For adaptive case, however,
 //	we must keep track of the defect on the surface
-	if(lev >= m_LocalFullRefLevel){
+	if(lev >= m_LocalFullRefLevel || m_mgstats.valid() || m_spDebugWriter.valid())
+	{
 		GMG_PROFILE_BEGIN(GMG_UpdateDefectAfterBaseSolver);
 		ld.A->apply_sub(*ld.sd, *ld.sc);
 		GMG_PROFILE_END();
@@ -2099,7 +2832,7 @@ lmgc(int lev, int cycleType)
 
 //	check if already base level
 	if(lev == m_baseLev) {
-		base_solve(m_topLev);
+		base_solve(m_baseLev);
 		return;
 	} else if(lev < m_baseLev){
 		UG_THROW("GMG::lmgc: call lmgc only for lev > baseLev.");
@@ -2162,7 +2895,7 @@ write_debug(const GF& rGF, std::string name, int cycleNo)
 	GridLevel gl = rGF.grid_level();
 	std::stringstream ss;
 	ss << "GMG_" << name << GridLevelAppendix(gl);
-	ss << "_i" << std::setfill('0') << std::setw(3) << m_dbgIterCnt;
+	ss << "_i" << std::setfill('0') << std::setw(3) << 0;
 	if (cycleNo >= 0) ss << "_cycle" << std::setfill('0') << std::setw(3) << cycleNo;
 	ss << ".vec";
 
@@ -2236,7 +2969,8 @@ template <typename TDomain, typename TAlgebra>
 void AssembledMultiGridCycle<TDomain, TAlgebra>::
 log_debug_data(int lvl, int cycleNo, std::string name)
 {
-	if(m_spDebugWriter.valid()){
+	if(m_spDebugWriter.valid() && m_dbgIterCnt == GMG_CHECK_ITER && GMG_CHECK_ENABLED)
+	{
 		std::string defName("Def_"); defName.append(name);
 		std::string curName("Cor_"); curName.append(name);
 		write_debug(m_vLevData[lvl]->sd, defName, cycleNo);

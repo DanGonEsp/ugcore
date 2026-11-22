@@ -261,8 +261,17 @@ class GMRES
 
 					gamma[i] /= h[i][i];
 
-				//	x = x + gamma[i] * v[i]
+				#ifdef UG_PARALLEL
+					if (!v[i]->change_storage_type(PST_CONSISTENT))
+						UG_THROW("GMRES: Cannot convert Krylov vector to consistent storage.");
+				#endif
+
+					// x = x + gamma[i] * v[i]
 					VecScaleAppend(x, *v[i], gamma[i]);
+
+				#ifdef UG_PARALLEL
+					x.set_storage_type(PST_CONSISTENT);
+				#endif
 
 					if(i == 0) break;
 				}
