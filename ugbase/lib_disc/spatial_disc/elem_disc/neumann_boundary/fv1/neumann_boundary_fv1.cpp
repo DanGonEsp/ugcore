@@ -222,12 +222,29 @@ add_rhs_elem(LocalVector& d, GridObject* elem, const MathVector<dim> vCornerCoor
 			const int si = m_vVectorData[data].BndSSGrp[s];
 			const std::vector<BF>& vBF = geo.bf(si);
 
-			for(size_t i = 0; i < vBF.size(); ++i){
-				MathVector<dim> val;
-				(*m_vVectorData[data].functor)(val, vBF[i].global_ip(), this->time(), si);
+			for(size_t i = 0; i < vBF.size(); ++i)
+			{
+				const BF& bf = vBF[i];
 
-				const int co = vBF[i].node_id();
-				d(_C_, co) -= VecDot(val, vBF[i].normal());
+				MathVector<dim> val;
+				VecSet(val, 0.0);
+
+				for(size_t sh = 0; sh < bf.num_sh(); ++sh)
+				{
+					const number shape = bf.shape(sh);
+
+					if(shape == 0.0) continue;
+
+					MathVector<dim> cornerVal;
+
+					(*m_vVectorData[data].functor)( cornerVal, vCornerCoords[sh], this->time(), si);
+
+					VecScaleAppend(val, shape, cornerVal);
+				}
+
+				const int co = bf.node_id();
+
+				d(_C_, co) -= VecDot(val, bf.normal());
 			}
 		}
 	}
