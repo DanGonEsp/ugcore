@@ -236,7 +236,7 @@ bool NewtonSolver<TAlgebra>::apply(vector_type& u)
 
 
 //	loop iteration
-	while(!m_spConvCheck->iteration_ended())
+	while(!m_spConvCheck->iteration_ended() || loopCnt == 0)
 	{
 		m_lastNumSteps = loopCnt;
 
